@@ -46,6 +46,10 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      # 本地 kind 集群跑在 arm64 上，而 runner 是 amd64。
+      # QEMU 让 buildx 能交叉构建出两种架构。
+      - uses: docker/setup-qemu-action@v3
+
       - uses: docker/setup-buildx-action@v3
 
       - name: Log in to GHCR
@@ -70,6 +74,7 @@ jobs:
         uses: docker/build-push-action@v6
         with:
           context: .
+          platforms: linux/amd64,linux/arm64
           push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
@@ -96,12 +101,37 @@ jobs:
           exit 1
 
   deploy:
-    name: Deploy
+    name: Deploy to local kind
     needs: build-and-push
     if: github.ref == 'refs/heads/main'
-    runs-on: ubuntu-latest
+    # 跑在你自己机器上的 runner —— GitHub 云端的 runner 碰不到本地集群。
+    runs-on: self-hosted
+    permissions:
+      contents: read
+      packages: read
     steps:
-      - name: Deploy placeholder
+      - uses: actions/checkout@v4
+
+      # runner 以 launchd 服务启动时 PATH 不含这些目录，kind/kubectl 会 not found。
+      - name: Ensure tool paths
         run: |
-          echo "Deploying ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:sha-$(echo ${{ github.sha }} | cut -c1-7)"
-          echo "Replace this step with your real target (Kubernetes, ECS, Fly.io, SSH + docker compose, ...)"
+          echo /opt/homebrew/bin >> "$GITHUB_PATH"
+          echo /usr/local/bin >> "$GITHUB_PATH"
+
+      - name: Resolve image tag
+        id: img
+        run: echo "ref=${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:sha-$(echo ${{ github.sha }} | cut -c1-7)" >> "$GITHUB_OUTPUT"
+
+      - name: Log in to GHCR
+        run: echo "${{ secrets.GITHUB_TOKEN }}" | docker login ${{ env.REGISTRY }} -u ${{ github.actor }} --password-stdin
+
+      - name: Deploy
+        env:
+          KIND_CLUSTER: ci-cd-test
+        run: ./scripts/deploy-local.sh "${{ steps.img.outputs.ref }}"
+
+      - name: Report rollout
+        run: |
+          kubectl --context kind-ci-cd-test -n ci-cd-test get pods -l app=api
+          kubectl --context kind-ci-cd-test -n ci-cd-test get deploy api \
+            -o jsonpath='{.spec.template.spec.containers[0].image}{"\n"}'

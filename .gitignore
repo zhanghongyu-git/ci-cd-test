@@ -5,3 +5,6 @@ venv/
 .pytest_cache/
 .ruff_cache/
 .env
+
+# 自托管 runner（含 561M 二进制和凭证，绝不能提交）
+actions-runner/
