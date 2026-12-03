@@ -3,16 +3,25 @@ name: CI/CD
 on:
   push:
     branches: [main]
-    tags: ["v*"]
   pull_request:
     branches: [main]
   workflow_dispatch:
 
+# 同一分支上只保留最新一次运行。没有这段的话,旧的构建可能后完成、
+# 后部署,把新 commit 覆盖掉。
+concurrency:
+  group: ci-cd-${{ github.ref }}
+  cancel-in-progress: true
+
 env:
-  REGISTRY: ghcr.io
-  IMAGE_NAME: ${{ github.repository }}
+  # 本地 registry(ACR 的替代品)。宿主机和集群内都用这个字符串 ——
+  # kind 节点里配了 containerd mirror 指向 http://registry:5000。
+  IMAGE_REPO: localhost:5001/ci-cd-test
 
 jobs:
+  # ---------------------------------------------------------------
+  # 跑在 GitHub 云端:干净环境,免费,能验证依赖声明是否完整。
+  # ---------------------------------------------------------------
   test:
     name: Lint & Test
     runs-on: ubuntu-latest
@@ -35,103 +44,90 @@ jobs:
       - name: Pytest
         run: pytest -v
 
-  build-and-push:
-    name: Build & Push Image
+  # ---------------------------------------------------------------
+  # 以下两个 job 跑在你自己的 Mac 上(自托管 runner)。
+  # 原因:本地 registry 和 kind 集群都在 NAT 后面,GitHub 云端进不来。
+  # ---------------------------------------------------------------
+  build:
+    name: Build & Push to local registry
     needs: test
     if: github.event_name != 'pull_request'
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      packages: write
-    steps:
-      - uses: actions/checkout@v4
-
-      # 本地 kind 集群跑在 arm64 上，而 runner 是 amd64。
-      # QEMU 让 buildx 能交叉构建出两种架构。
-      - uses: docker/setup-qemu-action@v3
-
-      - uses: docker/setup-buildx-action@v3
-
-      - name: Log in to GHCR
-        uses: docker/login-action@v3
-        with:
-          registry: ${{ env.REGISTRY }}
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Docker metadata
-        id: meta
-        uses: docker/metadata-action@v5
-        with:
-          images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
-          tags: |
-            type=ref,event=branch
-            type=ref,event=tag
-            type=sha,format=short
-            type=raw,value=latest,enable={{is_default_branch}}
-
-      - name: Build and push
-        uses: docker/build-push-action@v6
-        with:
-          context: .
-          platforms: linux/amd64,linux/arm64
-          push: true
-          tags: ${{ steps.meta.outputs.tags }}
-          labels: ${{ steps.meta.outputs.labels }}
-          build-args: |
-            GIT_SHA=${{ github.sha }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
-
-      - name: Smoke test the image
-        run: |
-          IMAGE=$(echo "${{ steps.meta.outputs.tags }}" | head -n 1)
-          docker run -d --name smoke -p 8000:8000 "$IMAGE"
-          for i in $(seq 1 20); do
-            if curl -fsS http://localhost:8000/healthz; then
-              echo "healthy"
-              docker rm -f smoke
-              exit 0
-            fi
-            sleep 2
-          done
-          echo "service did not become healthy"
-          docker logs smoke
-          docker rm -f smoke
-          exit 1
-
-  deploy:
-    name: Deploy to local kind
-    needs: build-and-push
-    if: github.ref == 'refs/heads/main'
-    # 跑在你自己机器上的 runner —— GitHub 云端的 runner 碰不到本地集群。
     runs-on: self-hosted
-    permissions:
-      contents: read
-      packages: read
+    outputs:
+      image: ${{ steps.meta.outputs.image }}
+      sha: ${{ steps.meta.outputs.sha }}
     steps:
       - uses: actions/checkout@v4
 
-      # runner 以 launchd 服务启动时 PATH 不含这些目录，kind/kubectl 会 not found。
+      # runner 以服务方式启动时 PATH 可能不含这些目录。
       - name: Ensure tool paths
         run: |
           echo /opt/homebrew/bin >> "$GITHUB_PATH"
           echo /usr/local/bin >> "$GITHUB_PATH"
 
-      - name: Resolve image tag
-        id: img
-        run: echo "ref=${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:sha-$(echo ${{ github.sha }} | cut -c1-7)" >> "$GITHUB_OUTPUT"
+      - name: Compute image ref
+        id: meta
+        run: |
+          SHORT_SHA="$(echo "${{ github.sha }}" | cut -c1-7)"
+          echo "sha=${SHORT_SHA}" >> "$GITHUB_OUTPUT"
+          echo "image=${IMAGE_REPO}:sha-${SHORT_SHA}" >> "$GITHUB_OUTPUT"
 
-      - name: Log in to GHCR
-        run: echo "${{ secrets.GITHUB_TOKEN }}" | docker login ${{ env.REGISTRY }} -u ${{ github.actor }} --password-stdin
+      - name: Preflight
+        run: |
+          docker info >/dev/null
+          curl -fsS --max-time 5 http://localhost:5001/v2/_catalog >/dev/null
+
+      # 本机就是 arm64,原生构建,不需要 QEMU 交叉编译。
+      - name: Build
+        run: |
+          docker build \
+            --build-arg GIT_SHA=${{ steps.meta.outputs.sha }} \
+            -t "${{ steps.meta.outputs.image }}" \
+            -t "${IMAGE_REPO}:latest" \
+            .
+
+      # 镜像推之前先真的跑一遍 —— 单元测试查不出 CMD 写错、
+      # 端口没暴露、少装系统库这类问题。
+      - name: Smoke test
+        run: |
+          docker rm -f smoke >/dev/null 2>&1 || true
+          docker run -d --name smoke -p 18000:8000 "${{ steps.meta.outputs.image }}"
+          ok=0
+          for i in $(seq 1 20); do
+            if curl -fsS --max-time 3 http://localhost:18000/healthz | \
+               grep -q "\"git_sha\":\"${{ steps.meta.outputs.sha }}\""; then
+              ok=1; break
+            fi
+            sleep 2
+          done
+          docker logs smoke | tail -20
+          docker rm -f smoke >/dev/null
+          [ "$ok" = "1" ] || { echo "!! 镜像健康检查失败"; exit 1; }
+
+      - name: Push
+        run: |
+          docker push "${{ steps.meta.outputs.image }}"
+          docker push "${IMAGE_REPO}:latest"
+
+  deploy:
+    name: Deploy to local kind
+    needs: build
+    if: github.ref == 'refs/heads/main'
+    runs-on: self-hosted
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Ensure tool paths
+        run: |
+          echo /opt/homebrew/bin >> "$GITHUB_PATH"
+          echo /usr/local/bin >> "$GITHUB_PATH"
 
       - name: Deploy
-        env:
-          KIND_CLUSTER: ci-cd-test
-        run: ./scripts/deploy-local.sh "${{ steps.img.outputs.ref }}"
+        run: ./scripts/deploy.sh "${{ needs.build.outputs.image }}" "${{ needs.build.outputs.sha }}"
 
-      - name: Report rollout
+      - name: Report
         run: |
           kubectl --context kind-ci-cd-test -n ci-cd-test get pods -l app=api
-          kubectl --context kind-ci-cd-test -n ci-cd-test get deploy api \
-            -o jsonpath='{.spec.template.spec.containers[0].image}{"\n"}'
+          echo "镜像: $(kubectl --context kind-ci-cd-test -n ci-cd-test get deploy api \
+            -o jsonpath='{.spec.template.spec.containers[0].image}')"
+          echo "健康: $(curl -fsS --max-time 5 http://localhost:30080/healthz)"

@@ -1,0 +1,23 @@
+# 本地 "AKS" —— 单节点 kind 集群。
+#
+# 两处关键配置：
+#   1. containerdConfigPatches 让节点把 localhost:5001 这个名字解析到
+#      本地 registry 容器。这样宿主机 push 和集群内 pull 用的是
+#      同一个镜像字符串，Deployment 里不需要写两套地址。
+#   2. extraPortMappings 把 NodePort 30080 透出到宿主机，
+#      所以 http://localhost:30080 能直接访问服务。
+kind: Cluster
+apiVersion: kind.x-k8s.io/v1alpha4
+name: ci-cd-test
+
+containerdConfigPatches:
+  - |-
+    [plugins."io.containerd.grpc.v1.cri".registry]
+      config_path = "/etc/containerd/certs.d"
+
+nodes:
+  - role: control-plane
+    extraPortMappings:
+      - containerPort: 30080
+        hostPort: 30080
+        protocol: TCP

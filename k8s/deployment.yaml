@@ -20,12 +20,21 @@ spec:
       labels:
         app: api
     spec:
+      # 旧 pod 收到 SIGTERM 前,先留 5 秒让 endpoints 控制器把它从
+      # Service 摘掉,否则滚动更新期间仍会有请求被打到正在退出的 pod 上。
+      # 没有这一段,maxUnavailable:0 只保证"副本数不降",不保证请求不断。
+      terminationGracePeriodSeconds: 30
       containers:
         - name: api
-          image: ghcr.io/zhanghongyu-git/ci-cd-test:latest
-          # kind load 把镜像直接塞进节点，所以不要 Always,
-          # 否则 kubelet 会去 GHCR 拉私有镜像而失败。
+          # 由 scripts/deploy.sh 替换成具体的 localhost:5001/ci-cd-test:sha-xxxxxxx。
+          # 不写死 tag,避免 apply 先把镜像改回某个固定值、再被 set image 覆盖,
+          # 从而触发一次多余的 rollout。
+          image: __IMAGE__
           imagePullPolicy: IfNotPresent
+          lifecycle:
+            preStop:
+              exec:
+                command: ["sleep", "5"]
           ports:
             - name: http
               containerPort: 8000
