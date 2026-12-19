@@ -49,6 +49,11 @@ def add(a: float, b: float):
     return {"a": a, "b": b, "sum": a + b}
 
 
+@app.get("/hello")
+def hello(name: str = "world"):
+    return {"greeting": f"Hello, {name}!"}
+
+
 @app.post("/echo", response_model=EchoOut)
 def echo(payload: EchoIn):
     logger.info("echo called, message length=%d", len(payload.message))
