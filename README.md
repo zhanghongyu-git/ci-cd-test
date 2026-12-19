@@ -10,6 +10,7 @@ entirely on a local machine — no cloud registry, no remote server.
 | GET    | `/`        | Service name and version               |
 | GET    | `/healthz` | Health check, reports the built `git_sha` |
 | GET    | `/add`     | `?a=1&b=2` → sum                       |
+| GET    | `/hello`   | `?name=CI` → greeting (default `world`) |
 | POST   | `/echo`    | `{"message": "hi"}` → echo             |
 
 Interactive docs at `/docs`. Once deployed: <http://localhost:30080/docs>.

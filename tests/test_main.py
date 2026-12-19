@@ -23,6 +23,17 @@ def test_add():
     assert r.json()["sum"] == 3.5
 
 
+def test_hello_default():
+    r = client.get("/hello")
+    assert r.status_code == 200
+    assert r.json() == {"greeting": "Hello, world!"}
+
+
+def test_hello_name():
+    r = client.get("/hello", params={"name": "CI"})
+    assert r.json() == {"greeting": "Hello, CI!"}
+
+
 def test_echo():
     r = client.post("/echo", json={"message": "hello"})
     assert r.status_code == 200
