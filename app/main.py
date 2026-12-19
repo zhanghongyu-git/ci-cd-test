@@ -1,3 +1,4 @@
+import logging
 import os
 from datetime import UTC, datetime
 
@@ -6,6 +7,8 @@ from pydantic import BaseModel
 
 APP_VERSION = os.getenv("APP_VERSION", "0.1.0")
 GIT_SHA = os.getenv("GIT_SHA", "unknown")
+
+logger = logging.getLogger("ci-cd-test")
 
 app = FastAPI(title="ci-cd-test", version=APP_VERSION)
 
@@ -48,4 +51,5 @@ def add(a: float, b: float):
 
 @app.post("/echo", response_model=EchoOut)
 def echo(payload: EchoIn):
+    logger.info("echo called, message length=%d", len(payload.message))
     return EchoOut(echo=payload.message, length=len(payload.message))
